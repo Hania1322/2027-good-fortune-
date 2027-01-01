@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>New Year 2027 — WebGPU PBR Fireworks v2</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #040711;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #f8fafc;
+    }
+    canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #fxCanvas { pointer-events: none; }
+    .badge {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(10, 15, 30, 0.65);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(10px);
+      font-size: 12px;
+      letter-spacing: 0.04em;
+      color: #cbd5e1;
+      z-index: 10;
+    }
+    .badge strong { color: #38bdf8; }
+    .controls {
+      position: fixed;
+      left: 50%;
+      bottom: 22px;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 16px;
+      border-radius: 999px;
+      background: rgba(10, 14, 28, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      backdrop-filter: blur(14px);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+      z-index: 10;
+      width: min(560px, 92vw);
+    }
+    button {
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      color: #fff;
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    button:hover { background: rgba(255, 255, 255, 0.24); }
+    input[type="range"] {
+      flex: 1;
+      accent-color: #ffd166;
+      cursor: pointer;
+    }
+    .time {
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      color: #cbd5e1;
+      min-width: 78px;
+      text-align: right;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gpuCanvas"></canvas>
+  <canvas id="fxCanvas"></canvas>
+
+  <div class="badge" id="rendererBadge">Renderer: <strong>Initializing…</strong></div>
+
+  <div class="controls">
+    <button id="playBtn">Pause</button>
+    <button id="replayBtn">Replay</button>
+    <input id="scrubber" type="range" min="0" max="12" step="0.02" value="0" />
+    <span class="time" id="timeLabel">0.0s / 12.0s</span>
+  </div>
+
+  <script>
+    const DURATION = 12.0;
+    const LAUNCH = 2.4;
+    const BOOM = 3.6;
+    const ROCKET_DURATION = Math.max(BOOM - LAUNCH, 1e-6);
+
+    const badge = document.getElementById("rendererBadge");
+    const gpuCanvas = document.getElementById("gpuCanvas");
+    const fxCanvas = document.getElementById("fxCanvas");
+    const ctx = fxCanvas.getContext("2d");
+
+    const playBtn = document.getElementById("playBtn");
+    const replayBtn = document.getElementById("replayBtn");
+    const scrubber = document.getElementById("scrubber");
+    const timeLabel = document.getElementById("timeLabel");
+
+    let W = window.innerWidth;
+    let H = window.innerHeight;
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    function resize() {
+      W = window.innerWidth;
+      H = window.innerHeight;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      gpuCanvas.width = Math.floor(W * dpr);
+      gpuCanvas.height = Math.floor(H * dpr);
+      fxCanvas.width = Math.floor(W * dpr);
+      fxCanvas.height = Math.floor(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    // Deterministic PRNG for consistent starfield, city lights & fireworks
+    function mulberry32(a) {
+      return function() {
+        let t = a += 0x6D2B79F5;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    const rng = mulberry32(2027);
+    const stars = Array.from({ length: 240 }, () => ({
+      x: rng(),
+      y: rng() * 0.72,
+      r: 0.6 + rng() * 1.9,
+      phase: rng() * Math.PI * 2,
+      speed: 0.8 + rng() * 2.2,
+      hue: 200 + rng() * 60
+    }));
+
+    const cityLights = Array.from({ length: 180 }, () => ({
+      x: rng(),
+      y: 0.72 + rng() * 0.045,
+      r: 1.0 + rng() * 2.2,
+      c: rng() > 0.25 ? "#ffd166" : "#38bdf8"
+    }));
+
+    const shells = [
+      { ox: -0.26, oy: -0.14, delay: 0.25, radius: 0.22, color: "#ff4d6d", alt: "#ffccd5" },
+      { ox:  0.27, oy: -0.16, delay: 0.55, radius: 0.24, color: "#00f5d4", alt: "#b8fff9" },
+      { ox: -0.16, oy: -0.26, delay: 0.95, radius: 0.20, color: "#fee440", alt: "#fff3b0" },
+      { ox:  0.18, oy: -0.24, delay: 1.25, radius: 0.21, color: "#c77dff", alt: "#e0aaff" },
+      { ox:  0.00, oy: -0.20, delay: 1.65, radius: 0.28, color: "#ff9f1c", alt: "#ffbf69" },
+      { ox: -0.34, oy: -0.08, delay: 2.05, radius: 0.19, color: "#4cc9f0", alt: "#90e0ef" },
+      { ox:  0.35, oy: -0.09, delay: 2.35, radius: 0.19, color: "#f72585", alt: "#ff8fab" }
+    ];
+
+    const rainSeeds = Array.from({ length: 240 }, () => ({
+      ox: (rng() - 0.5) * 0.85,
+      oy: rng() * 0.45,
+      speed: 0.12 + rng() * 0.18,
+      size: 1.2 + rng() * 2.4,
+      hue: 32 + rng() * 24
+    }));
+
+    // Optional WebGPU PBR Star Sky & Water Horizon Shader
+    let gpuState = null;
+    async function initWebGPU() {
+      if (!navigator.gpu) {
+        badge.innerHTML = 'Renderer: <strong>Canvas 2D PBR Fallback</strong>';
+        return;
+      }
+      try {
+        const adapter = await navigator.gpu.requestAdapter();
+        if (!adapter) throw new Error("No GPU adapter");
+        const device = await adapter.requestDevice();
+        const context = gpuCanvas.getContext("webgpu");
+        const format = navigator.gpu.getPreferredCanvasFormat();
+        context.configure({ device, format, alphaMode: "opaque" });
+
+        const shaderCode = /* wgsl */`
+          struct Uniforms {
+            time: f32,
+            width: f32,
+            height: f32,
+            flash: f32,
+          };
+          @group(0) @binding(0) var<uniform> u: Uniforms;
+
+          struct VSOut {
+            @builtin(position) pos: vec4f,
+            @location(0) uv: vec2f,
+          };
+
+          @vertex
+          fn vs_main(@builtin(vertex_index) idx: u32) -> VSOut {
+            var pos = array<vec2f, 3>(
+              vec2f(-1.0, -1.0),
+              vec2f( 3.0, -1.0),
+              vec2f(-1.0,  3.0)
+            );
+            var out: VSOut;
+            out.pos = vec4f(pos[idx], 0.0, 1.0);
+            out.uv = pos[idx] * 0.5 + 0.5;
+            return out;
+          }
+
+          fn hash21(p: vec2f) -> f32 {
+            var q = fract(p * vec2f(123.34, 456.21));
+            q += dot(q, q + 45.32);
+            return fract(q.x * q.y);
+          }
+
+          @fragment
+          fn fs_main(in: VSOut) -> @location(0) vec4f {
+            let uv = in.uv;
+            let horizon = 0.25;
+            var col = vec3f(0.0);
+
+            if (uv.y >= horizon) {
+              // Deep atmospheric night sky gradient
+              let sy = clamp((uv.y - horizon) / (1.0 - horizon), 0.0, 1.0);
+              let zenith = vec3f(0.015, 0.025, 0.075);
+              let horCol = vec3f(0.06, 0.09, 0.20) + vec3f(0.18, 0.14, 0.06) * u.flash;
+              col = mix(horCol, zenith, pow(sy, 0.72));
+
+              // Subtle nebula / Milky Way band
+              let band = exp(-pow((uv.x - 0.5 + (uv.y - 0.6) * 0.45) * 3.8, 2.0));
+              col += vec3f(0.05, 0.03, 0.10) * band * sy;
+
+              // PBR-inspired emissive stars
+              let grid = floor(uv * vec2f(160.0, 90.0));
+              let f = fract(uv * vec2f(160.0, 90.0)) - 0.5;
+              let h = hash21(grid);
+              if (h > 0.965) {
+                let d = length(f);
+                let twinkle = 0.65 + 0.35 * sin(u.time * (2.0 + h * 5.0) + h * 100.0);
+                let glow = smoothstep(0.32, 0.0, d) * twinkle;
+                let tint = mix(vec3f(0.75, 0.85, 1.0), vec3f(1.0, 0.92, 0.72), fract(h * 17.3));
+                col += tint * glow * 1.4;
+              }
+            } else {
+              // PBR water plane: Fresnel + microfacet specular ripple
+              let wy = (horizon - uv.y) / horizon;
+              let wave = sin(uv.x * 75.0 + u.time * 1.8) * cos(uv.y * 120.0 - u.time * 1.2) * 0.015;
+              let fresnel = pow(1.0 - wy, 3.0);
+              let deepWater = vec3f(0.01, 0.025, 0.065);
+              let specCol = vec3f(0.18, 0.28, 0.48) + vec3f(0.95, 0.78, 0.42) * u.flash;
+              col = mix(deepWater, specCol, fresnel * (0.45 + 0.55 * abs(wave) * 18.0));
+            }
+            return vec4f(col, 1.0);
+          }
+        `;
+
+        const module = device.createShaderModule({ code: shaderCode });
+        const pipeline = device.createRenderPipeline({
+          layout: "auto",
+          vertex: { module, entryPoint: "vs_main" },
+          fragment: { module, entryPoint: "fs_main", targets: [{ format }] },
+          primitive: { topology: "triangle-list" }
+        });
+
+        const uniformBuffer = device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        });
+        const bindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [{ binding: 0, resource: { buffer: uniformBuffer } }]
+        });
+
+        gpuState = { device, context, pipeline, uniformBuffer, bindGroup };
+        badge.innerHTML = 'Renderer: <strong>WebGPU PBR Active</strong>';
+      } catch (e) {
+        badge.innerHTML = 'Renderer: <strong>Canvas 2D PBR Fallback</strong>';
+      }
+    }
+    initWebGPU();
+
+    function drawFallbackSky(t, flash) {
+      const horizonY = H * 0.75;
+      const grad = ctx.createLinearGradient(0, 0, 0, horizonY);
+      grad.addColorStop(0, "#050919");
+      grad.addColorStop(1, flash > 0.02 ? `rgb(${18 + flash * 65}, ${24 + flash * 50}, ${52 + flash * 28})` : "#111a36");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, horizonY);
+
+      // Twinkling star sky
+      for (const s of stars) {
+        const tw = 0.45 + 0.55 * Math.sin(t * s.speed + s.phase);
+        ctx.fillStyle = `hsla(${s.hue}, 80%, 88%, ${tw})`;
+        ctx.beginPath();
+        ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Water horizon
+      const waterGrad = ctx.createLinearGradient(0, horizonY, 0, H);
+      waterGrad.addColorStop(0, "#0f1e3d");
+      waterGrad.addColorStop(1, "#040814");
+      ctx.fillStyle = waterGrad;
+      ctx.fillRect(0, horizonY, W, H - horizonY);
+    }
+
+    function drawBurst(cx, cy, spread, age, maxR, color, altColor, count = 120, isReflected = false) {
+      const alpha = Math.max(0.04, Math.exp(-0.42 * age));
+      const r = maxR * spread;
+      const gravity = 28 * Math.pow(age, 1.35);
+
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      for (let i = 0; i < count; i++) {
+        const angle = (i / count) * Math.PI * 2;
+        const ringScale = i % 2 === 0 ? 1.0 : 0.62;
+        const px = cx + Math.cos(angle) * r * ringScale;
+        const py = cy + Math.sin(angle) * r * ringScale + gravity;
+        const tx = cx + Math.cos(angle) * r * ringScale * 0.82;
+        const ty = cy + Math.sin(angle) * r * ringScale * 0.82 + gravity * 0.72;
+
+        const c = i % 2 === 0 ? color : altColor;
+        ctx.strokeStyle = c;
+        ctx.globalAlpha = isReflected ? alpha * 0.22 : alpha * 0.85;
+        ctx.lineWidth = isReflected ? 1.5 : 2.6;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(px, py);
+        ctx.stroke();
+
+        ctx.fillStyle = "#ffffff";
+        ctx.globalAlpha = isReflected ? alpha * 0.25 : alpha;
+        ctx.beginPath();
+        ctx.arc(px, py, isReflected ? 1.5 : 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function renderFrame(t) {
+      const horizonY = H * 0.75;
+      const cx = W * 0.5;
+      const cy = H * 0.36;
+      const age = Math.max(0, t - BOOM);
+      const flash = t >= BOOM ? Math.max(0, 0.9 * Math.exp(-3.8 * age)) : 0;
+
+      if (gpuState) {
+        gpuState.device.queue.writeBuffer(
+          gpuState.uniformBuffer,
+          0,
+          new Float32Array([t, W, H, flash])
+        );
+        const encoder = gpuState.device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{
+            view: gpuState.context.getCurrentTexture().createView(),
+            clearValue: { r: 0.015, g: 0.025, b: 0.06, a: 1 },
+            loadOp: "clear",
+            storeOp: "store"
+          }]
+        });
+        pass.setPipeline(gpuState.pipeline);
+        pass.setBindGroup(0, gpuState.bindGroup);
+        pass.draw(3);
+        pass.end();
+        gpuState.device.queue.submit([encoder.finish()]);
+        ctx.clearRect(0, 0, W, H);
+      } else {
+        drawFallbackSky(t, flash);
+      }
+
+      // City skyline lights + subtle reflection
+      for (const l of cityLights) {
+        const lx = l.x * W;
+        const ly = l.y * H;
+        ctx.fillStyle = l.c;
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(lx, ly, l.r, l.r * 1.4);
+        ctx.globalAlpha = 0.2;
+        ctx.fillRect(lx, horizonY + (horizonY - ly) * 0.9 + 6, l.r, l.r * 2.2);
+      }
+      ctx.globalAlpha = 1;
+
+      if (t < LAUNCH) {
+        const progress = Math.min(Math.max(t / Math.max(LAUNCH, 1e-6), 0), 1);
+        const num = Math.max(1, 3 - Math.floor(progress * 3));
+        const pulse = 1 + 0.3 * (1 - ((progress * 3) % 1));
+        ctx.save();
+        ctx.font = `800 ${Math.floor(Math.min(W, H) * 0.16 * pulse)}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.shadowColor = "#ffd166";
+        ctx.shadowBlur = 28;
+        ctx.fillStyle = "#fff3b0";
+        ctx.fillText(String(num), cx, cy);
+        ctx.restore();
+      } else if (t < BOOM) {
+        const p = Math.min(Math.max((t - LAUNCH) / ROCKET_DURATION, 0), 1);
+        const ry = horizonY - (horizonY - cy) * p;
+        ctx.save();
+        ctx.shadowColor = "#ffd166";
+        ctx.shadowBlur = 20;
+        ctx.fillStyle = "#fff8d6";
+        ctx.beginPath();
+        ctx.arc(cx, ry, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else {
+        // Center flash
+        if (flash > 0.02) {
+          const fg = ctx.createRadialGradient(cx, cy, 4, cx, cy, Math.min(W, H) * 0.48);
+          fg.addColorStop(0, `rgba(255, 250, 220, ${flash * 0.8})`);
+          fg.addColorStop(1, "rgba(255, 180, 80, 0)");
+          ctx.fillStyle = fg;
+          ctx.fillRect(0, 0, W, H);
+        }
+
+        // Enlarged central colorful burst
+        const mainSpread = 1 - Math.exp(-1.7 * age);
+        const baseR = Math.min(W, H) * 0.34;
+        drawBurst(cx, cy, mainSpread, age, baseR, "#ffd166", "#ff4d6d", 150, false);
+
+        // Multi-shell colorful blooms
+        for (const s of shells) {
+          const dt = age - s.delay;
+          if (dt > 0) {
+            const sp = 1 - Math.exp(-2.2 * dt);
+            const sx = cx + s.ox * W;
+            const sy = cy + s.oy * H;
+            drawBurst(sx, sy, sp, dt, Math.min(W, H) * s.radius, s.color, s.alt, 84, false);
+          }
+        }
+
+        // Golden rain
+        const rainAge = age - 2.3;
+        if (rainAge > 0) {
+          const rainAlpha = Math.max(0.12, Math.min(0.9, Math.exp(-0.22 * rainAge)));
+          ctx.save();
+          ctx.globalCompositeOperation = "lighter";
+          for (const p of rainSeeds) {
+            const px = cx + p.ox * W;
+            const py = (cy + p.oy * H + rainAge * p.speed * H) % (horizonY - 8);
+            ctx.fillStyle = `hsla(${p.hue}, 95%, 68%, ${rainAlpha})`;
+            ctx.beginPath();
+            ctx.arc(px, py, p.size, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+
+        // Text reveal
+        const yAge = age - 4.4;
+        if (yAge > 0) {
+          const alpha = Math.min(1, yAge / 0.85);
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.shadowColor = "#ff9f1c";
+          ctx.shadowBlur = 32;
+          ctx.fillStyle = "#fff8d6";
+          ctx.font = `900 ${Math.floor(Math.min(W, H) * 0.14)}px sans-serif`;
+          ctx.fillText("2027", cx, cy - 18);
+          ctx.restore();
+        }
+
+        const bAge = age - 5.6;
+        if (bAge > 0) {
+          const alpha = Math.min(1, bAge / 0.85);
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.shadowColor = "#38bdf8";
+          ctx.shadowBlur = 22;
+          ctx.fillStyle = "#e0f2fe";
+          ctx.font = `700 ${Math.floor(Math.min(W, H) * 0.048)}px sans-serif`;
+          ctx.fillText("HAPPY NEW YEAR", cx, cy + Math.min(W, H) * 0.085);
+          ctx.restore();
+        }
+      }
+
+      // Water horizon line
+      ctx.strokeStyle = "rgba(148, 197, 255, 0.25)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, horizonY);
+      ctx.lineTo(W, horizonY);
+      ctx.stroke();
+    }
+
+    let playing = true;
+    let simTime = 0;
+    let lastTs = performance.now();
+
+    function tick(now) {
+      const dt = (now - lastTs) / 1000;
+      lastTs = now;
+      if (playing) {
+        simTime += dt;
+        if (simTime >= DURATION) simTime = 0;
+        scrubber.value = simTime.toFixed(2);
+      }
+      timeLabel.textContent = `${simTime.toFixed(1)}s / ${DURATION.toFixed(1)}s`;
+      renderFrame(simTime);
+      requestAnimationFrame(tick);
+    }
+
+    playBtn.addEventListener("click", () => {
+      playing = !playing;
+      playBtn.textContent = playing ? "Pause" : "Play";
+    });
+    replayBtn.addEventListener("click", () => {
+      simTime = 0;
+      playing = true;
+      playBtn.textContent = "Pause";
+    });
+    scrubber.addEventListener("input", () => {
+      simTime = parseFloat(scrubber.value);
+      timeLabel.textContent = `${simTime.toFixed(1)}s / ${DURATION.toFixed(1)}s`;
+    });
+
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>
